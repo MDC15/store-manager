@@ -1,0 +1,6 @@
+{
+  "name": "Quản Lý Kho & Đơn Hàng",
+  "description": "Ứng dụng nội bộ quản lý tồn kho, đơn hàng và báo cáo bán hàng lưu trữ cục bộ bằng SQLite.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
