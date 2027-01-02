@@ -259,9 +259,9 @@ Bộ test Vitest (`src/server/business-logic.test.ts`) bao phủ:
 
 ---
 
-## 8. Triển khai online (Docker / Railway / Render)
+## 8. Triển khai online (Docker / Render)
 
-Dự án có sẵn `Dockerfile`, `.dockerignore`, `railway.json` và `render.yaml`.
+Dự án có sẵn `Dockerfile`, `.dockerignore` và `render.yaml`.
 
 > **Quan trọng:** dữ liệu nằm trong SQLite tại `DATABASE_PATH` (mặc định trong container là `/data/app.db`). Trên cloud **bắt buộc gắn persistent volume vào `/data`**, nếu không dữ liệu sẽ mất sau mỗi lần deploy/restart. Không nên deploy lên nền tảng serverless (Vercel) vì filesystem không ghi bền.
 
@@ -276,14 +276,6 @@ docker run -d --name store-manager -p 3000:3000 \
 ```
 
 Mở `http://localhost:3000`. Container tự chạy `npm run db:setup` (idempotent) trước khi start.
-
-### Railway
-
-1. Vào https://railway.com → **New Project** → **Deploy from GitHub repo** → chọn repo này.
-2. Railway tự nhận `Dockerfile` và `railway.json`.
-3. Trong service → **Variables**, thêm `DATABASE_PATH=/data/app.db`.
-4. Trong service → **Volumes** → **Add Volume**, mount path `/data`.
-5. Deploy xong, vào **Settings → Networking → Generate Domain** để lấy URL public.
 
 ### Render
 
