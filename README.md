@@ -259,30 +259,23 @@ Bộ test Vitest (`src/server/business-logic.test.ts`) bao phủ:
 
 ---
 
-## 8. Triển khai online (Docker / Render)
+## 8. Triển khai online trên Render (gói Free)
 
-Dự án có sẵn `Dockerfile`, `.dockerignore` và `render.yaml`.
+Dự án có sẵn `render.yaml` để deploy dạng Node Web Service trên Render gói Free (không dùng Docker).
 
-> **Quan trọng:** dữ liệu nằm trong SQLite tại `DATABASE_PATH` (mặc định trong container là `/data/app.db`). Trên cloud **bắt buộc gắn persistent volume vào `/data`**, nếu không dữ liệu sẽ mất sau mỗi lần deploy/restart. Không nên deploy lên nền tảng serverless (Vercel) vì filesystem không ghi bền.
+1. Vào https://dashboard.render.com → **New → Blueprint** → chọn repo này.
+   Render tự đọc `render.yaml` và tạo Web Service với:
+   - Build: `npm ci --include=dev && npm run build`
+   - Start: `npm run db:setup && npm run start`
+   - Biến môi trường: `DATABASE_PATH=./data/app.db`, `NODE_VERSION=22.14.0`
+2. Hoặc tạo Web Service thủ công: Runtime **Node**, Build Command và Start Command như trên, thêm biến `DATABASE_PATH=./data/app.db`.
+3. Sau khi deploy, Render cấp URL dạng `https://store-manager-xxxx.onrender.com`.
 
-### Chạy thử bằng Docker
-
-```bash
-docker build -t store-manager .
-docker run -d --name store-manager -p 3000:3000 \
-  -v store-manager-data:/data \
-  -e DATABASE_PATH=/data/app.db \
-  store-manager
-```
-
-Mở `http://localhost:3000`. Container tự chạy `npm run db:setup` (idempotent) trước khi start.
-
-### Render
-
-1. Vào https://dashboard.render.com → **New → Blueprint** → chọn repo này. Render đọc `render.yaml` và tự tạo Web Service + Disk `/data` + biến `DATABASE_PATH`.
-2. Hoặc tạo Web Service thủ công: Runtime **Docker**, thêm Disk mount `/data` (dung lượng 1GB), env `DATABASE_PATH=/data/app.db`.
-
-> Lưu ý: đổi mật khẩu mặc định `admin/admin123` sau khi deploy lên Internet.
+> **Cảnh báo dữ liệu:** gói Free của Render dùng filesystem tạm thời (ephemeral), không gắn được persistent disk. File SQLite `./data/app.db` sẽ **mất khi redeploy/restart** và có thể mất khi service ngủ rồi khởi động lại. Chỉ nên dùng để demo/thử nghiệm; nếu cần giữ dữ liệu lâu dài, hãy dùng Render gói có Disk (paid) hoặc chuyển sang database remote (Postgres/Turso).
+>
+> **Bảo mật:** đổi mật khẩu mặc định `admin/admin123` sau khi deploy lên Internet.
+>
+> Gói Free sẽ ngủ sau khoảng 15 phút không có truy cập; lần truy cập đầu tiên có thể chậm vài chục giây.
 
 ---
 
