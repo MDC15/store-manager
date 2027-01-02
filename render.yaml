@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: store-manager
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /login
+    envVars:
+      - key: DATABASE_PATH
+        value: /data/app.db
+    disk:
+      name: store-data
+      mountPath: /data
+      sizeGB: 1
