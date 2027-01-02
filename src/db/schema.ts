@@ -18,6 +18,29 @@ export const ORDER_STATUS_VALUES = [
 
 export type OrderStatus = (typeof ORDER_STATUS_VALUES)[number];
 
+export const ORDER_SOURCE_VALUES = [
+  'threads',
+  'facebook',
+  'instagram',
+  'zalo',
+  'tiktok',
+  'other',
+  'unknown',
+] as const;
+
+export type OrderSource = (typeof ORDER_SOURCE_VALUES)[number];
+
+export const NEW_ORDER_SOURCE_VALUES = [
+  'threads',
+  'facebook',
+  'instagram',
+  'zalo',
+  'tiktok',
+  'other',
+] as const;
+
+export type NewOrderSource = (typeof NEW_ORDER_SOURCE_VALUES)[number];
+
 export const STOCK_MOVEMENT_TYPES = [
   'import',
   'sale',
@@ -74,18 +97,18 @@ export const orders = sqliteTable(
     customerName: text('customer_name').notNull(),
     customerPhone: text('customer_phone').notNull(),
     customerAddress: text('customer_address').notNull(),
+    source: text('source', { enum: ORDER_SOURCE_VALUES }).notNull().default('unknown'),
     totalAmount: integer('total_amount').notNull(),
-    shippingFee: integer('shipping_fee').notNull().default(0),
+    actualShippingFee: integer('actual_shipping_fee').notNull().default(0),
     grandTotal: integer('grand_total').notNull(),
     codAmount: integer('cod_amount').notNull().default(0),
+    ckAmount: integer('ck_amount').notNull().default(0),
     trackingCode: text('tracking_code'),
     paymentMethod: text('payment_method', { enum: ['COD', 'CK'] }).notNull(),
     paymentStatus: text('payment_status', { enum: ['unpaid', 'paid'] })
       .notNull()
       .default('unpaid'),
-    status: text('status', {
-      enum: ORDER_STATUS_VALUES,
-    })
+    status: text('status', { enum: ORDER_STATUS_VALUES })
       .notNull()
       .default('new'),
     cancelReason: text('cancel_reason'),
@@ -105,6 +128,7 @@ export const orders = sqliteTable(
     index('idx_orders_customer_phone').on(table.customerPhone),
     index('idx_orders_code').on(table.code),
     index('idx_orders_tracking_code').on(table.trackingCode),
+    index('idx_orders_source').on(table.source),
     uniqueIndex('idx_orders_idempotency_key').on(table.idempotencyKey),
   ]
 );
@@ -137,9 +161,7 @@ export const stockMovements = sqliteTable(
     productId: integer('product_id')
       .notNull()
       .references(() => products.id),
-    type: text('type', {
-      enum: STOCK_MOVEMENT_TYPES,
-    }).notNull(),
+    type: text('type', { enum: STOCK_MOVEMENT_TYPES }).notNull(),
     quantityChange: integer('quantity_change').notNull(),
     stockAfter: integer('stock_after').notNull(),
     orderId: integer('order_id').references(() => orders.id),

@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, lt, like } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, like, lt } from 'drizzle-orm';
 import type { DbContext } from '../../db';
 import {
   orderItems,
@@ -7,15 +7,19 @@ import {
   products,
   stockMovements,
   users,
+  type OrderSource,
   type OrderStatus,
 } from '../../db/schema';
 import { formatMoney, getOrderStatusLabel, normalizePhone } from '../../lib/format';
+import { getWaybillSuggestion, validatePaymentAmounts } from '../../lib/order-money';
+import { isNewOrderSource, type NewOrderSource } from '../../lib/sources';
 import { getVnCompactDate, getVnDayBounds } from '../../lib/timezone';
 import { AppError } from '../errors';
 import type {
   AuthUser,
   OrderDetailDto,
   OrderListItemDto,
+  OrderListSummary,
   OrderStatusCounts,
 } from '../types';
 
@@ -34,13 +38,22 @@ export const ALLOWED_TRANSITIONS: Record<OrderStatus, readonly OrderStatus[]> = 
   cancelled: [],
 };
 
+export function isTransitionAllowed(from: OrderStatus, to: OrderStatus): boolean {
+  return ALLOWED_TRANSITIONS[from]?.includes(to) ?? false;
+}
+
 function assertTransitionAllowed(from: OrderStatus, to: OrderStatus): void {
-  const allowed = ALLOWED_TRANSITIONS[from];
-  if (!allowed.includes(to)) {
+  if (!isTransitionAllowed(from, to)) {
     throw new AppError(
       400,
       `Không thể chuyển trạng thái đơn hàng từ "${getOrderStatusLabel(from)}" sang "${getOrderStatusLabel(to)}"`
     );
+  }
+}
+
+function assertValidNewSource(source: string): asserts source is NewOrderSource {
+  if (!isNewOrderSource(source)) {
+    throw new AppError(400, 'Vui lòng chọn nguồn đơn hàng hợp lệ (không được để Chưa xác định)');
   }
 }
 
@@ -101,10 +114,12 @@ export function getOrderDetail(ctx: DbContext, orderId: number): OrderDetailDto 
       customerName: orders.customerName,
       customerPhone: orders.customerPhone,
       customerAddress: orders.customerAddress,
+      source: orders.source,
       totalAmount: orders.totalAmount,
-      shippingFee: orders.shippingFee,
+      actualShippingFee: orders.actualShippingFee,
       grandTotal: orders.grandTotal,
       codAmount: orders.codAmount,
+      ckAmount: orders.ckAmount,
       trackingCode: orders.trackingCode,
       paymentMethod: orders.paymentMethod,
       paymentStatus: orders.paymentStatus,
@@ -172,22 +187,30 @@ export function getOrderDetail(ctx: DbContext, orderId: number): OrderDetailDto 
   };
 }
 
+export interface CreateOrderInput {
+  customerName: string;
+  customerPhone: string;
+  customerAddress: string;
+  source: string;
+  paymentMethod: 'COD' | 'CK';
+  ckAmount?: number;
+  note: string;
+  idempotencyKey?: string;
+  items: OrderItemInput[];
+}
+
 export function createOrder(
   ctx: DbContext,
-  input: {
-    customerName: string;
-    customerPhone: string;
-    customerAddress: string;
-    shippingFee: number;
-    paymentMethod: 'COD' | 'CK';
-    note: string;
-    idempotencyKey?: string;
-    items: OrderItemInput[];
-  },
+  input: CreateOrderInput,
   actor: AuthUser,
   nowMs: number = Date.now()
 ): OrderDetailDto {
+  const source = input.source;
+  assertValidNewSource(source);
   assertNoDuplicateProducts(input.items);
+  if (input.items.length === 0) {
+    throw new AppError(400, 'Đơn hàng phải có ít nhất 1 sản phẩm');
+  }
 
   if (input.idempotencyKey) {
     const existingByKey = ctx.db
@@ -222,6 +245,9 @@ export function createOrder(
     }> = [];
 
     for (const item of input.items) {
+      if (!Number.isInteger(item.quantity) || item.quantity <= 0) {
+        throw new AppError(400, 'Số lượng sản phẩm phải lớn hơn 0');
+      }
       const product = ctx.db
         .select()
         .from(products)
@@ -253,11 +279,18 @@ export function createOrder(
     }
 
     const totalAmount = preparedItems.reduce((sum, i) => sum + i.lineTotal, 0);
-    const shippingFee = input.shippingFee;
-    const grandTotal = totalAmount + shippingFee;
-    const codAmount = input.paymentMethod === 'COD' ? grandTotal : 0;
-    const code = generateOrderCode(ctx, nowMs);
+    const actualShippingFee = 0;
+    const grandTotal = totalAmount + actualShippingFee;
+    const codAmount = input.paymentMethod === 'COD' ? totalAmount : 0;
+    const ckAmount =
+      input.paymentMethod === 'CK' ? (input.ckAmount ?? totalAmount) : 0;
 
+    const amountError = validatePaymentAmounts(input.paymentMethod, codAmount, ckAmount);
+    if (amountError) {
+      throw new AppError(400, amountError);
+    }
+
+    const code = generateOrderCode(ctx, nowMs);
     const insertedOrder = ctx.db
       .insert(orders)
       .values({
@@ -265,10 +298,12 @@ export function createOrder(
         customerName: input.customerName.trim(),
         customerPhone: normalizePhone(input.customerPhone),
         customerAddress: input.customerAddress.trim(),
+        source,
         totalAmount,
-        shippingFee,
+        actualShippingFee,
         grandTotal,
         codAmount,
+        ckAmount,
         trackingCode: null,
         paymentMethod: input.paymentMethod,
         paymentStatus: 'unpaid',
@@ -349,21 +384,26 @@ export function createOrder(
   return getOrderDetail(ctx, createdOrderId);
 }
 
+export interface UpdateOrderInput {
+  customerName: string;
+  customerPhone: string;
+  customerAddress: string;
+  source: string;
+  paymentMethod: 'COD' | 'CK';
+  ckAmount?: number;
+  note: string;
+  items: OrderItemInput[];
+}
+
 export function updateOrder(
   ctx: DbContext,
   orderId: number,
-  input: {
-    customerName: string;
-    customerPhone: string;
-    customerAddress: string;
-    shippingFee: number;
-    paymentMethod: 'COD' | 'CK';
-    note: string;
-    items: OrderItemInput[];
-  },
+  input: UpdateOrderInput,
   actor: AuthUser,
   nowMs: number = Date.now()
 ): OrderDetailDto {
+  const source = input.source;
+  assertValidNewSource(source);
   assertNoDuplicateProducts(input.items);
 
   ctx.sqlite.transaction(() => {
@@ -425,11 +465,14 @@ export function updateOrder(
           );
         }
         const nextStock = product.stockQuantity - delta;
-        ctx.db
-          .update(products)
-          .set({ stockQuantity: nextStock, updatedAt: nowMs })
-          .where(eq(products.id, productId))
-          .run();
+        const guard = ctx.sqlite
+          .prepare(
+            'UPDATE products SET stock_quantity = stock_quantity - ?, updated_at = ? WHERE id = ? AND stock_quantity >= ?'
+          )
+          .run(delta, nowMs, productId, delta);
+        if (guard.changes !== 1) {
+          throw new AppError(400, `${product.name} không đủ tồn kho`);
+        }
 
         ctx.db
           .insert(stockMovements)
@@ -500,8 +543,16 @@ export function updateOrder(
     }
 
     const totalAmount = finalLines.reduce((sum, l) => sum + l.lineTotal, 0);
-    const grandTotal = totalAmount + input.shippingFee;
-    const codAmount = input.paymentMethod === 'COD' ? grandTotal : 0;
+    const actualShippingFee = order.actualShippingFee;
+    const grandTotal = totalAmount + actualShippingFee;
+    const codAmount = input.paymentMethod === 'COD' ? totalAmount : 0;
+    const ckAmount =
+      input.paymentMethod === 'CK' ? (input.ckAmount ?? totalAmount) : 0;
+
+    const amountError = validatePaymentAmounts(input.paymentMethod, codAmount, ckAmount);
+    if (amountError) {
+      throw new AppError(400, amountError);
+    }
 
     ctx.db
       .update(orders)
@@ -509,10 +560,12 @@ export function updateOrder(
         customerName: input.customerName.trim(),
         customerPhone: normalizePhone(input.customerPhone),
         customerAddress: input.customerAddress.trim(),
+        source,
         totalAmount,
-        shippingFee: input.shippingFee,
+        actualShippingFee,
         grandTotal,
         codAmount,
+        ckAmount,
         paymentMethod: input.paymentMethod,
         note: input.note.trim(),
         updatedAt: nowMs,
@@ -536,20 +589,26 @@ export function updateOrder(
   return getOrderDetail(ctx, orderId);
 }
 
+export interface WaybillInput {
+  trackingCode: string;
+  actualShippingFee: number;
+  codAmount?: number;
+  ckAmount?: number;
+}
+
 export function markWaybillCreated(
   ctx: DbContext,
   orderId: number,
-  input: {
-    trackingCode: string;
-    shippingFee: number;
-    codAmount?: number;
-  },
+  input: WaybillInput,
   actor: AuthUser,
   nowMs: number = Date.now()
 ): OrderDetailDto {
   const cleanTracking = input.trackingCode.trim();
   if (!cleanTracking) {
     throw new AppError(400, 'Vui lòng nhập mã vận đơn');
+  }
+  if (!Number.isInteger(input.actualShippingFee) || input.actualShippingFee < 0) {
+    throw new AppError(400, 'Phí VC thực tế phải là số nguyên không âm');
   }
 
   ctx.sqlite.transaction(() => {
@@ -566,28 +625,43 @@ export function markWaybillCreated(
 
     assertUniqueTrackingCode(ctx, cleanTracking, order.id);
 
-    const shippingFee = input.shippingFee;
-    const grandTotal = order.totalAmount + shippingFee;
-    const codAmount =
-      order.paymentMethod === 'CK'
-        ? 0
-        : input.codAmount !== undefined
-          ? input.codAmount
-          : grandTotal;
+    const suggestion = getWaybillSuggestion({
+      paymentMethod: order.paymentMethod,
+      totalAmount: order.totalAmount,
+      actualShippingFee: input.actualShippingFee,
+      currentCodAmount: order.codAmount,
+      currentCkAmount: order.ckAmount,
+    });
 
-    ctx.db
-      .update(orders)
-      .set({
-        trackingCode: cleanTracking,
-        shippingFee,
-        grandTotal,
+    const codAmount =
+      order.paymentMethod === 'COD'
+        ? (input.codAmount ?? suggestion.suggestedCod)
+        : 0;
+    const ckAmount =
+      order.paymentMethod === 'CK' ? (input.ckAmount ?? order.ckAmount) : 0;
+
+    const amountError = validatePaymentAmounts(order.paymentMethod, codAmount, ckAmount);
+    if (amountError) {
+      throw new AppError(400, amountError);
+    }
+
+    const guard = ctx.sqlite
+      .prepare(
+        "UPDATE orders SET tracking_code = ?, actual_shipping_fee = ?, grand_total = ?, cod_amount = ?, ck_amount = ?, status = 'waybill_created', waybill_created_at = ?, updated_at = ? WHERE id = ? AND status = 'new'"
+      )
+      .run(
+        cleanTracking,
+        input.actualShippingFee,
+        suggestion.grandTotal,
         codAmount,
-        status: 'waybill_created',
-        waybillCreatedAt: nowMs,
-        updatedAt: nowMs,
-      })
-      .where(eq(orders.id, orderId))
-      .run();
+        ckAmount,
+        nowMs,
+        nowMs,
+        order.id
+      );
+    if (guard.changes !== 1) {
+      throw new AppError(400, 'Đơn hàng đã thay đổi trạng thái, vui lòng tải lại');
+    }
 
     ctx.db
       .insert(orderStatusLogs)
@@ -595,7 +669,7 @@ export function markWaybillCreated(
         orderId: order.id,
         fromStatus: 'new',
         toStatus: 'waybill_created',
-        note: `Tạo vận đơn ${cleanTracking} · Phí ship: ${formatMoney(shippingFee)} · Tổng COD: ${formatMoney(codAmount)}`,
+        note: `Tạo vận đơn ${cleanTracking} · Phí VC thực tế: ${formatMoney(input.actualShippingFee)} · ${order.paymentMethod === 'COD' ? 'Tổng COD' : 'Tổng CK'}: ${formatMoney(order.paymentMethod === 'COD' ? codAmount : ckAmount)}`,
         createdBy: actor.id,
         createdAt: nowMs,
       })
@@ -608,17 +682,16 @@ export function markWaybillCreated(
 export function updateWaybill(
   ctx: DbContext,
   orderId: number,
-  input: {
-    trackingCode: string;
-    shippingFee: number;
-    codAmount?: number;
-  },
+  input: WaybillInput,
   actor: AuthUser,
   nowMs: number = Date.now()
 ): OrderDetailDto {
   const cleanTracking = input.trackingCode.trim();
   if (!cleanTracking) {
     throw new AppError(400, 'Vui lòng nhập mã vận đơn');
+  }
+  if (!Number.isInteger(input.actualShippingFee) || input.actualShippingFee < 0) {
+    throw new AppError(400, 'Phí VC thực tế phải là số nguyên không âm');
   }
 
   ctx.sqlite.transaction(() => {
@@ -644,24 +717,31 @@ export function updateWaybill(
 
     assertUniqueTrackingCode(ctx, cleanTracking, order.id);
 
-    const shippingFee = input.shippingFee;
-    const grandTotal = order.totalAmount + shippingFee;
+    const grandTotal = order.totalAmount + input.actualShippingFee;
     const codAmount =
-      order.paymentMethod === 'CK'
-        ? 0
-        : input.codAmount !== undefined
-          ? input.codAmount
-          : order.codAmount;
+      order.paymentMethod === 'COD' ? (input.codAmount ?? order.codAmount) : 0;
+    const ckAmount =
+      order.paymentMethod === 'CK' ? (input.ckAmount ?? order.ckAmount) : 0;
+
+    const amountError = validatePaymentAmounts(order.paymentMethod, codAmount, ckAmount);
+    if (amountError) {
+      throw new AppError(400, amountError);
+    }
 
     const changes: string[] = [];
     if ((order.trackingCode ?? '') !== cleanTracking) {
       changes.push(`Mã vận đơn: ${order.trackingCode ?? 'trống'} → ${cleanTracking}`);
     }
-    if (order.shippingFee !== shippingFee) {
-      changes.push(`Phí ship: ${formatMoney(order.shippingFee)} → ${formatMoney(shippingFee)}`);
+    if (order.actualShippingFee !== input.actualShippingFee) {
+      changes.push(
+        `Phí VC thực tế: ${formatMoney(order.actualShippingFee)} → ${formatMoney(input.actualShippingFee)}`
+      );
     }
     if (order.codAmount !== codAmount) {
       changes.push(`Tổng COD: ${formatMoney(order.codAmount)} → ${formatMoney(codAmount)}`);
+    }
+    if (order.ckAmount !== ckAmount) {
+      changes.push(`Tổng CK: ${formatMoney(order.ckAmount)} → ${formatMoney(ckAmount)}`);
     }
 
     if (changes.length === 0) {
@@ -672,9 +752,10 @@ export function updateWaybill(
       .update(orders)
       .set({
         trackingCode: cleanTracking,
-        shippingFee,
+        actualShippingFee: input.actualShippingFee,
         grandTotal,
         codAmount,
+        ckAmount,
         updatedAt: nowMs,
       })
       .where(eq(orders.id, orderId))
@@ -867,7 +948,7 @@ export function updateOrderStatus(
   if (toStatus === 'waybill_created') {
     throw new AppError(
       400,
-      'Vui lòng dùng chức năng Đánh dấu đã tạo đơn để nhập mã vận đơn, phí vận chuyển và tổng COD'
+      'Vui lòng dùng chức năng Đánh dấu đã tạo đơn để nhập mã vận đơn, phí VC thực tế và tổng tiền'
     );
   }
 
@@ -881,15 +962,14 @@ export function updateOrderStatus(
 
     const setDeliveredAt = toStatus === 'delivered' ? nowMs : order.deliveredAt;
 
-    ctx.db
-      .update(orders)
-      .set({
-        status: toStatus,
-        deliveredAt: setDeliveredAt,
-        updatedAt: nowMs,
-      })
-      .where(eq(orders.id, orderId))
-      .run();
+    const guard = ctx.sqlite
+      .prepare(
+        'UPDATE orders SET status = ?, delivered_at = ?, updated_at = ? WHERE id = ? AND status = ?'
+      )
+      .run(toStatus, setDeliveredAt, nowMs, order.id, order.status);
+    if (guard.changes !== 1) {
+      throw new AppError(400, 'Đơn hàng đã thay đổi trạng thái, vui lòng tải lại');
+    }
 
     const defaultNote =
       toStatus === 'handed_to_carrier'
@@ -961,6 +1041,7 @@ export interface ListOrdersOptions {
   to?: string;
   paymentMethod?: 'all' | 'COD' | 'CK';
   paymentStatus?: 'all' | 'unpaid' | 'paid';
+  source?: 'all' | OrderSource;
   status?: 'all' | OrderStatus;
   page?: number;
   pageSize?: number;
@@ -976,6 +1057,7 @@ export function listOrders(
   pageSize: number;
   totalPages: number;
   statusCounts: OrderStatusCounts;
+  summary: OrderListSummary;
 } {
   const baseConditions = [];
 
@@ -991,6 +1073,9 @@ export function listOrders(
   if (options.paymentStatus && options.paymentStatus !== 'all') {
     baseConditions.push(eq(orders.paymentStatus, options.paymentStatus));
   }
+  if (options.source && options.source !== 'all') {
+    baseConditions.push(eq(orders.source, options.source));
+  }
 
   let baseRows = ctx.db
     .select({
@@ -999,10 +1084,12 @@ export function listOrders(
       customerName: orders.customerName,
       customerPhone: orders.customerPhone,
       customerAddress: orders.customerAddress,
+      source: orders.source,
       totalAmount: orders.totalAmount,
-      shippingFee: orders.shippingFee,
+      actualShippingFee: orders.actualShippingFee,
       grandTotal: orders.grandTotal,
       codAmount: orders.codAmount,
+      ckAmount: orders.ckAmount,
       trackingCode: orders.trackingCode,
       paymentMethod: orders.paymentMethod,
       paymentStatus: orders.paymentStatus,
@@ -1034,7 +1121,6 @@ export function listOrders(
     );
   }
 
-  // Compute status counts respecting other active filters (payment method, payment status, search, date range)
   const statusCounts: OrderStatusCounts = {
     all: baseRows.length,
     new: 0,
@@ -1053,6 +1139,17 @@ export function listOrders(
     options.status && options.status !== 'all'
       ? baseRows.filter((r) => r.status === options.status)
       : baseRows;
+
+  const summary: OrderListSummary = rows.reduce<OrderListSummary>(
+    (acc, r) => ({
+      totalAmount: acc.totalAmount + r.totalAmount,
+      actualShippingFee: acc.actualShippingFee + r.actualShippingFee,
+      codAmount: acc.codAmount + r.codAmount,
+      ckAmount: acc.ckAmount + r.ckAmount,
+      totalQuantity: acc.totalQuantity,
+    }),
+    { totalAmount: 0, actualShippingFee: 0, codAmount: 0, ckAmount: 0, totalQuantity: 0 }
+  );
 
   const total = rows.length;
   const pageSize = Math.max(1, Math.min(200, options.pageSize ?? 20));
@@ -1091,27 +1188,24 @@ export function listOrders(
     };
   });
 
-  return { items, total, page, pageSize, totalPages, statusCounts };
+  return { items, total, page, pageSize, totalPages, statusCounts, summary };
 }
 
 export function lookupCustomerByPhone(
   ctx: DbContext,
   phoneRaw: string
 ): { customerName: string; customerPhone: string; customerAddress: string } | null {
-  const clean = normalizePhone(phoneRaw);
-  if (!/^\d{9,11}$/.test(clean)) {
-    return null;
-  }
-  const latest = ctx.db
+  const phone = normalizePhone(phoneRaw);
+  if (!phone) return null;
+  const row = ctx.db
     .select({
       customerName: orders.customerName,
       customerPhone: orders.customerPhone,
       customerAddress: orders.customerAddress,
     })
     .from(orders)
-    .where(eq(orders.customerPhone, clean))
+    .where(eq(orders.customerPhone, phone))
     .orderBy(desc(orders.createdAt), desc(orders.id))
     .get();
-
-  return latest ?? null;
+  return row ?? null;
 }

@@ -10,10 +10,12 @@ CREATE TABLE IF NOT EXISTS orders (
   customer_name TEXT NOT NULL,
   customer_phone TEXT NOT NULL,
   customer_address TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'unknown' CHECK (source IN ('threads', 'facebook', 'instagram', 'zalo', 'tiktok', 'other', 'unknown')),
   total_amount INTEGER NOT NULL CHECK (total_amount >= 0),
-  shipping_fee INTEGER NOT NULL DEFAULT 0 CHECK (shipping_fee >= 0),
+  actual_shipping_fee INTEGER NOT NULL DEFAULT 0 CHECK (actual_shipping_fee >= 0),
   grand_total INTEGER NOT NULL CHECK (grand_total >= 0),
   cod_amount INTEGER NOT NULL DEFAULT 0 CHECK (cod_amount >= 0),
+  ck_amount INTEGER NOT NULL DEFAULT 0 CHECK (ck_amount >= 0),
   tracking_code TEXT,
   payment_method TEXT NOT NULL CHECK (payment_method IN ('COD', 'CK')),
   payment_status TEXT NOT NULL DEFAULT 'unpaid' CHECK (payment_status IN ('unpaid', 'paid')),
@@ -35,6 +37,7 @@ CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at);
 CREATE INDEX IF NOT EXISTS idx_orders_customer_phone ON orders(customer_phone);
 CREATE INDEX IF NOT EXISTS idx_orders_code ON orders(code);
 CREATE INDEX IF NOT EXISTS idx_orders_tracking_code ON orders(tracking_code);
+CREATE INDEX IF NOT EXISTS idx_orders_source ON orders(source);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idempotency_key ON orders(idempotency_key);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_tracking_code_ci ON orders(LOWER(tracking_code)) WHERE tracking_code IS NOT NULL;
 `;
@@ -131,55 +134,39 @@ function getColumnNames(ctx: DbContext, tableName: string): Set<string> {
   return new Set(cols.map((c) => c.name));
 }
 
-function migrateOrdersTableIfNeeded(ctx: DbContext): void {
-  const existingSql = getTableSql(ctx, 'orders');
-  if (!existingSql) return;
-
-  const cols = getColumnNames(ctx, 'orders');
-  const hasNewStatuses =
-    existingSql.includes("'waybill_created'") &&
-    existingSql.includes("'handed_to_carrier'") &&
-    existingSql.includes("'delivering'") &&
-    existingSql.includes("'delivered'") &&
-    existingSql.includes("'returned'");
-  const hasNewColumns =
-    cols.has('tracking_code') &&
-    cols.has('cod_amount') &&
-    cols.has('waybill_created_at') &&
-    cols.has('delivered_at') &&
-    cols.has('returned_at');
-
-  if (hasNewStatuses && hasNewColumns) {
-    // Ensure case-insensitive unique index on tracking_code exists
-    ctx.sqlite.exec(ORDERS_INDEXES_SQL);
-    return;
-  }
-
+function rebuildOrdersForV2(ctx: DbContext, cols: Set<string>): void {
+  const shippingExpr = cols.has('actual_shipping_fee')
+    ? 'actual_shipping_fee'
+    : cols.has('shipping_fee')
+      ? 'shipping_fee'
+      : '0';
   const trackingExpr = cols.has('tracking_code') ? 'tracking_code' : 'NULL';
-  const codExpr = cols.has('cod_amount')
-    ? 'cod_amount'
-    : "CASE WHEN payment_method = 'COD' THEN grand_total ELSE 0 END";
+  const ckExpr = cols.has('ck_amount') ? 'ck_amount' : '0';
+  const codExpr = cols.has('cod_amount') ? 'cod_amount' : '0';
+  const sourceExpr = cols.has('source') ? 'source' : "'unknown'";
   const waybillAtExpr = cols.has('waybill_created_at') ? 'waybill_created_at' : 'NULL';
+  const returnedAtExpr = cols.has('returned_at') ? 'returned_at' : 'NULL';
   const deliveredAtExpr = cols.has('delivered_at')
     ? 'delivered_at'
     : "CASE WHEN status = 'completed' THEN updated_at ELSE NULL END";
-  const returnedAtExpr = cols.has('returned_at') ? 'returned_at' : 'NULL';
 
   ctx.sqlite.pragma('foreign_keys = OFF');
   try {
     ctx.sqlite.transaction(() => {
-      ctx.sqlite.exec('DROP TABLE IF EXISTS orders_v11_new;');
+      ctx.sqlite.exec('DROP TABLE IF EXISTS orders_v2_new;');
       ctx.sqlite.exec(`
-        CREATE TABLE orders_v11_new (
+        CREATE TABLE orders_v2_new (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           code TEXT NOT NULL UNIQUE,
           customer_name TEXT NOT NULL,
           customer_phone TEXT NOT NULL,
           customer_address TEXT NOT NULL,
+          source TEXT NOT NULL DEFAULT 'unknown' CHECK (source IN ('threads', 'facebook', 'instagram', 'zalo', 'tiktok', 'other', 'unknown')),
           total_amount INTEGER NOT NULL CHECK (total_amount >= 0),
-          shipping_fee INTEGER NOT NULL DEFAULT 0 CHECK (shipping_fee >= 0),
+          actual_shipping_fee INTEGER NOT NULL DEFAULT 0 CHECK (actual_shipping_fee >= 0),
           grand_total INTEGER NOT NULL CHECK (grand_total >= 0),
           cod_amount INTEGER NOT NULL DEFAULT 0 CHECK (cod_amount >= 0),
+          ck_amount INTEGER NOT NULL DEFAULT 0 CHECK (ck_amount >= 0),
           tracking_code TEXT,
           payment_method TEXT NOT NULL CHECK (payment_method IN ('COD', 'CK')),
           payment_status TEXT NOT NULL DEFAULT 'unpaid' CHECK (payment_status IN ('unpaid', 'paid')),
@@ -197,18 +184,16 @@ function migrateOrdersTableIfNeeded(ctx: DbContext): void {
       `);
 
       ctx.sqlite.exec(`
-        INSERT INTO orders_v11_new (
-          id, code, customer_name, customer_phone, customer_address,
-          total_amount, shipping_fee, grand_total, cod_amount, tracking_code,
+        INSERT INTO orders_v2_new (
+          id, code, customer_name, customer_phone, customer_address, source,
+          total_amount, actual_shipping_fee, grand_total, cod_amount, ck_amount, tracking_code,
           payment_method, payment_status, status, cancel_reason, note,
           idempotency_key, waybill_created_at, delivered_at, returned_at,
           created_by, created_at, updated_at
         )
         SELECT
-          id, code, customer_name, customer_phone, customer_address,
-          total_amount, shipping_fee, grand_total,
-          ${codExpr},
-          ${trackingExpr},
+          id, code, customer_name, customer_phone, customer_address, ${sourceExpr},
+          total_amount, ${shippingExpr}, grand_total, ${codExpr}, ${ckExpr}, ${trackingExpr},
           payment_method, payment_status,
           CASE status
             WHEN 'shipping' THEN 'delivering'
@@ -216,15 +201,13 @@ function migrateOrdersTableIfNeeded(ctx: DbContext): void {
             ELSE status
           END,
           cancel_reason, note, idempotency_key,
-          ${waybillAtExpr},
-          ${deliveredAtExpr},
-          ${returnedAtExpr},
+          ${waybillAtExpr}, ${deliveredAtExpr}, ${returnedAtExpr},
           created_by, created_at, updated_at
         FROM orders;
       `);
 
       ctx.sqlite.exec('DROP TABLE orders;');
-      ctx.sqlite.exec('ALTER TABLE orders_v11_new RENAME TO orders;');
+      ctx.sqlite.exec('ALTER TABLE orders_v2_new RENAME TO orders;');
       ctx.sqlite.exec(ORDERS_INDEXES_SQL);
     })();
   } finally {
@@ -237,19 +220,95 @@ function migrateOrdersTableIfNeeded(ctx: DbContext): void {
   }
 }
 
+function migrateOrdersTableIfNeeded(ctx: DbContext): void {
+  const existingSql = getTableSql(ctx, 'orders');
+  if (!existingSql) return;
+
+  const cols = getColumnNames(ctx, 'orders');
+  const hasNewStatuses =
+    existingSql.includes("'waybill_created'") &&
+    existingSql.includes("'handed_to_carrier'") &&
+    existingSql.includes("'delivering'") &&
+    existingSql.includes("'delivered'") &&
+    existingSql.includes("'returned'");
+
+  // Older databases with legacy status CHECK constraints must be rebuilt.
+  if (!hasNewStatuses) {
+    rebuildOrdersForV2(ctx, cols);
+  } else {
+    // v1.1 -> v2 in-place, additive migration preserving all data.
+    if (cols.has('shipping_fee') && !cols.has('actual_shipping_fee')) {
+      ctx.sqlite.exec('ALTER TABLE orders RENAME COLUMN shipping_fee TO actual_shipping_fee;');
+      cols.delete('shipping_fee');
+      cols.add('actual_shipping_fee');
+    }
+    if (!cols.has('actual_shipping_fee')) {
+      ctx.sqlite.exec(
+        'ALTER TABLE orders ADD COLUMN actual_shipping_fee INTEGER NOT NULL DEFAULT 0 CHECK (actual_shipping_fee >= 0);'
+      );
+    }
+    if (!cols.has('cod_amount')) {
+      ctx.sqlite.exec(
+        'ALTER TABLE orders ADD COLUMN cod_amount INTEGER NOT NULL DEFAULT 0 CHECK (cod_amount >= 0);'
+      );
+    }
+    if (!cols.has('ck_amount')) {
+      ctx.sqlite.exec(
+        'ALTER TABLE orders ADD COLUMN ck_amount INTEGER NOT NULL DEFAULT 0 CHECK (ck_amount >= 0);'
+      );
+    }
+    if (!cols.has('source')) {
+      ctx.sqlite.exec(
+        "ALTER TABLE orders ADD COLUMN source TEXT NOT NULL DEFAULT 'unknown' CHECK (source IN ('threads', 'facebook', 'instagram', 'zalo', 'tiktok', 'other', 'unknown'));"
+      );
+    }
+    if (!cols.has('tracking_code')) {
+      ctx.sqlite.exec('ALTER TABLE orders ADD COLUMN tracking_code TEXT;');
+    }
+    if (!cols.has('waybill_created_at')) {
+      ctx.sqlite.exec('ALTER TABLE orders ADD COLUMN waybill_created_at INTEGER;');
+    }
+    if (!cols.has('delivered_at')) {
+      ctx.sqlite.exec('ALTER TABLE orders ADD COLUMN delivered_at INTEGER;');
+    }
+    if (!cols.has('returned_at')) {
+      ctx.sqlite.exec('ALTER TABLE orders ADD COLUMN returned_at INTEGER;');
+    }
+  }
+
+  // Idempotent data backfills (safe to run repeatedly).
+  ctx.sqlite.exec(`
+    UPDATE orders SET source = 'unknown' WHERE source IS NULL OR source = '';
+    UPDATE orders SET status = 'delivering' WHERE status = 'shipping';
+    UPDATE orders SET status = 'delivered' WHERE status = 'completed';
+    UPDATE orders SET ck_amount = 0 WHERE payment_method = 'COD' AND ck_amount <> 0;
+    UPDATE orders SET cod_amount = 0 WHERE payment_method = 'CK' AND cod_amount <> 0;
+    UPDATE orders SET ck_amount = CASE WHEN grand_total > 0 THEN grand_total ELSE total_amount END
+      WHERE payment_method = 'CK' AND (ck_amount IS NULL OR ck_amount <= 0);
+    UPDATE orders SET cod_amount = CASE WHEN grand_total > 0 THEN grand_total ELSE total_amount END
+      WHERE payment_method = 'COD' AND (cod_amount IS NULL OR cod_amount <= 0);
+    UPDATE orders SET actual_shipping_fee = 0 WHERE actual_shipping_fee IS NULL;
+    UPDATE orders SET grand_total = total_amount + actual_shipping_fee WHERE grand_total IS NULL;
+  `);
+  ctx.sqlite.exec(ORDERS_INDEXES_SQL);
+}
+
 function migrateStockMovementsTableIfNeeded(ctx: DbContext): void {
   const existingSql = getTableSql(ctx, 'stock_movements');
   if (!existingSql) return;
-  if (existingSql.includes("'order_return'")) {
-    return;
-  }
+  const hasNewTypes =
+    existingSql.includes("'order_return'") &&
+    existingSql.includes("'import'") &&
+    existingSql.includes("'sale'") &&
+    existingSql.includes("'adjust'");
+  if (hasNewTypes) return;
 
   ctx.sqlite.pragma('foreign_keys = OFF');
   try {
     ctx.sqlite.transaction(() => {
-      ctx.sqlite.exec('DROP TABLE IF EXISTS stock_movements_v11_new;');
+      ctx.sqlite.exec('DROP TABLE IF EXISTS stock_movements_v2_new;');
       ctx.sqlite.exec(`
-        CREATE TABLE stock_movements_v11_new (
+        CREATE TABLE stock_movements_v2_new (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           product_id INTEGER NOT NULL REFERENCES products(id),
           type TEXT NOT NULL CHECK (type IN ('import', 'sale', 'cancel_return', 'order_return', 'adjust')),
@@ -263,18 +322,31 @@ function migrateStockMovementsTableIfNeeded(ctx: DbContext): void {
       `);
 
       ctx.sqlite.exec(`
-        INSERT INTO stock_movements_v11_new (
+        INSERT INTO stock_movements_v2_new (
           id, product_id, type, quantity_change, stock_after,
           order_id, reason, created_by, created_at
         )
         SELECT
-          id, product_id, type, quantity_change, stock_after,
+          id, product_id,
+          CASE type
+            WHEN 'initial' THEN 'import'
+            WHEN 'order_sale' THEN 'sale'
+            WHEN 'order_edit' THEN 'sale'
+            WHEN 'adjustment' THEN 'adjust'
+            WHEN 'adjust' THEN 'adjust'
+            WHEN 'import' THEN 'import'
+            WHEN 'sale' THEN 'sale'
+            WHEN 'cancel_return' THEN 'cancel_return'
+            WHEN 'order_return' THEN 'order_return'
+            ELSE 'adjust'
+          END,
+          quantity_change, stock_after,
           order_id, reason, created_by, created_at
         FROM stock_movements;
       `);
 
       ctx.sqlite.exec('DROP TABLE stock_movements;');
-      ctx.sqlite.exec('ALTER TABLE stock_movements_v11_new RENAME TO stock_movements;');
+      ctx.sqlite.exec('ALTER TABLE stock_movements_v2_new RENAME TO stock_movements;');
       ctx.sqlite.exec(
         'CREATE INDEX IF NOT EXISTS idx_stock_movements_product_id ON stock_movements(product_id);'
       );

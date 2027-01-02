@@ -1,6 +1,6 @@
-import type { OrderStatus, StockMovementType } from '../db/schema';
+import type { OrderSource, OrderStatus, StockMovementType } from '../db/schema';
 
-export type { OrderStatus, StockMovementType };
+export type { OrderSource, OrderStatus, StockMovementType };
 
 export interface AuthUser {
   id: number;
@@ -63,10 +63,12 @@ export interface OrderListItemDto {
   customerName: string;
   customerPhone: string;
   customerAddress: string;
+  source: OrderSource;
   totalAmount: number;
-  shippingFee: number;
+  actualShippingFee: number;
   grandTotal: number;
   codAmount: number;
+  ckAmount: number;
   trackingCode: string | null;
   paymentMethod: 'COD' | 'CK';
   paymentStatus: 'unpaid' | 'paid';
@@ -92,6 +94,14 @@ export type OrderStatusCounts = {
   all: number;
 } & Record<OrderStatus, number>;
 
+export interface OrderListSummary {
+  totalAmount: number;
+  actualShippingFee: number;
+  codAmount: number;
+  ckAmount: number;
+  totalQuantity: number;
+}
+
 export interface ReportProductRow {
   productId: number;
   sku: string;
@@ -106,7 +116,20 @@ export interface ReportDayRow {
   label: string;
   orderCount: number;
   quantitySold: number;
-  revenue: number;
+  goodsRevenue: number;
+  shippingFee: number;
+  codTotal: number;
+  ckTotal: number;
+}
+
+export interface ReportSourceRow {
+  source: OrderSource;
+  label: string;
+  orderCount: number;
+  quantitySold: number;
+  goodsRevenue: number;
+  codTotal: number;
+  ckTotal: number;
 }
 
 export interface ReportDto {
@@ -114,14 +137,19 @@ export interface ReportDto {
   startDate: string;
   endDate: string;
   paymentMethod: 'all' | 'COD' | 'CK';
+  source: 'all' | OrderSource;
   orderCount: number;
   totalQuantitySold: number;
   productRevenue: number;
+  goodsRevenue: number;
   shippingTotal: number;
+  totalCod: number;
+  totalCk: number;
   totalRevenue: number;
   returnedCount: number;
   cancelledCount: number;
   byProduct: ReportProductRow[];
+  bySource: ReportSourceRow[];
   byPaymentMethod: {
     COD: { count: number; amount: number };
     CK: { count: number; amount: number };
@@ -134,6 +162,8 @@ export interface DashboardDto {
   todayOrderCount: number;
   todayTotalQuantity: number;
   todayRevenue: number;
+  todayCod: number;
+  todayCk: number;
   todayReturnedCount: number;
   todayCancelledCount: number;
   lowStockProducts: ProductDto[];

@@ -1,6 +1,6 @@
 export class AppError extends Error {
-  public readonly statusCode: number;
-  public readonly details?: Record<string, string>;
+  statusCode: number;
+  details?: Record<string, string>;
 
   constructor(statusCode: number, message: string, details?: Record<string, string>) {
     super(message);
@@ -10,12 +10,9 @@ export class AppError extends Error {
   }
 }
 
-export function isUniqueConstraintError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const code = (err as { code?: string }).code;
-  if (code === 'SQLITE_CONSTRAINT_UNIQUE' || code === 'SQLITE_CONSTRAINT_PRIMARYKEY') {
-    return true;
-  }
-  const message = (err as { message?: string }).message ?? '';
-  return message.includes('UNIQUE constraint failed');
+export function isUniqueConstraintError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const message = 'message' in error ? String((error as { message?: unknown }).message ?? '') : '';
+  const code = 'code' in error ? String((error as { code?: unknown }).code ?? '') : '';
+  return code === 'SQLITE_CONSTRAINT_UNIQUE' || message.includes('UNIQUE constraint failed');
 }

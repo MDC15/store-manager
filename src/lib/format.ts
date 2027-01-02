@@ -31,7 +31,10 @@ export function formatNumber(value: number): string {
   return integer.toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
 }
 
-export function getStockStatus(stockQuantity: number, lowStockThreshold: number): {
+export function getStockStatus(
+  stockQuantity: number,
+  lowStockThreshold: number
+): {
   key: 'in_stock' | 'low_stock' | 'out_of_stock';
   label: string;
 } {
@@ -56,6 +59,20 @@ export const ORDER_STATUS_LABELS: Record<string, string> = {
 
 export function getOrderStatusLabel(status: string): string {
   return ORDER_STATUS_LABELS[status] ?? status;
+}
+
+export const ORDER_SOURCE_LABELS: Record<string, string> = {
+  threads: 'Threads',
+  facebook: 'Facebook',
+  instagram: 'Instagram',
+  zalo: 'Zalo',
+  tiktok: 'TikTok',
+  other: 'Khác',
+  unknown: 'Chưa xác định',
+};
+
+export function getOrderSourceLabel(source: string): string {
+  return ORDER_SOURCE_LABELS[source] ?? source;
 }
 
 export function getPaymentStatusLabel(status: string): string {

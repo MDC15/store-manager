@@ -91,6 +91,11 @@ export const adjustStockSchema = z
     path: ['value'],
   });
 
+const ORDER_SOURCE_ENUM = z.enum(
+  ['threads', 'facebook', 'instagram', 'zalo', 'tiktok', 'other'],
+  { message: 'Vui lòng chọn nguồn đơn hàng' }
+);
+
 export const orderItemInputSchema = z.object({
   productId: z
     .number({ message: 'Vui lòng chọn sản phẩm' })
@@ -115,14 +120,15 @@ export const createOrderSchema = z
       .trim()
       .min(1, 'Vui lòng nhập địa chỉ giao hàng')
       .max(500, 'Địa chỉ tối đa 500 ký tự'),
-    shippingFee: z
-      .number({ message: 'Phí vận chuyển phải là số nguyên' })
-      .int('Phí vận chuyển phải là số nguyên (VND)')
-      .min(0, 'Phí vận chuyển không được âm')
-      .default(0),
+    source: ORDER_SOURCE_ENUM,
     paymentMethod: z.enum(['COD', 'CK'], {
       message: 'Vui lòng chọn hình thức thanh toán COD hoặc CK',
     }),
+    ckAmount: z
+      .number({ message: 'Tổng CK phải là số nguyên' })
+      .int('Tổng CK phải là số nguyên (VND)')
+      .min(1, 'Tổng CK phải lớn hơn 0')
+      .optional(),
     note: z.string().trim().max(1000, 'Ghi chú tối đa 1000 ký tự').default(''),
     idempotencyKey: z.string().trim().min(1).max(120).optional(),
     items: z
@@ -156,12 +162,13 @@ export const updateOrderSchema = z
       .trim()
       .min(1, 'Vui lòng nhập địa chỉ giao hàng')
       .max(500, 'Địa chỉ tối đa 500 ký tự'),
-    shippingFee: z
-      .number({ message: 'Phí vận chuyển phải là số nguyên' })
-      .int('Phí vận chuyển phải là số nguyên (VND)')
-      .min(0, 'Phí vận chuyển không được âm')
-      .default(0),
+    source: ORDER_SOURCE_ENUM,
     paymentMethod: z.enum(['COD', 'CK']),
+    ckAmount: z
+      .number({ message: 'Tổng CK phải là số nguyên' })
+      .int('Tổng CK phải là số nguyên (VND)')
+      .min(1, 'Tổng CK phải lớn hơn 0')
+      .optional(),
     note: z.string().trim().max(1000, 'Ghi chú tối đa 1000 ký tự').default(''),
     items: z
       .array(orderItemInputSchema)
@@ -187,14 +194,19 @@ export const waybillSchema = z.object({
     .trim()
     .min(1, 'Vui lòng nhập mã vận đơn')
     .max(100, 'Mã vận đơn tối đa 100 ký tự'),
-  shippingFee: z
-    .number({ message: 'Phí vận chuyển phải là số nguyên' })
-    .int('Phí vận chuyển phải là số nguyên (VND)')
-    .min(0, 'Phí vận chuyển không được âm'),
+  actualShippingFee: z
+    .number({ message: 'Phí VC thực tế phải là số nguyên' })
+    .int('Phí VC thực tế phải là số nguyên (VND)')
+    .min(0, 'Phí VC thực tế không được âm'),
   codAmount: z
     .number({ message: 'Tổng COD phải là số nguyên' })
     .int('Tổng COD phải là số nguyên (VND)')
-    .min(0, 'Tổng COD không được âm')
+    .min(1, 'Tổng COD phải lớn hơn 0')
+    .optional(),
+  ckAmount: z
+    .number({ message: 'Tổng CK phải là số nguyên' })
+    .int('Tổng CK phải là số nguyên (VND)')
+    .min(1, 'Tổng CK phải lớn hơn 0')
     .optional(),
 });
 
@@ -264,4 +276,7 @@ export const dateRangeQuerySchema = z.object({
   from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   paymentMethod: z.enum(['all', 'COD', 'CK']).optional(),
+  source: z
+    .enum(['all', 'threads', 'facebook', 'instagram', 'zalo', 'tiktok', 'other', 'unknown'])
+    .optional(),
 });

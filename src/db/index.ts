@@ -14,7 +14,7 @@ export interface DbContext {
 
 export function resolveDbPath(customPath?: string): string {
   const target = customPath ?? process.env.DATABASE_PATH ?? './data/app.db';
-  return path.resolve(process.cwd(), target);
+  return path.resolve(/*turbopackIgnore: true*/ process.cwd(), target);
 }
 
 export function openDatabase(customPath?: string): DbContext {

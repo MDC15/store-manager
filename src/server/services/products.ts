@@ -177,20 +177,15 @@ export function updateProduct(
   },
   actor: AuthUser
 ): ProductDto {
+  if (actor.role !== 'admin') {
+    throw new AppError(403, 'Chỉ tài khoản quản trị mới được chỉnh sửa sản phẩm và đơn giá');
+  }
   const existing = ctx.db.select().from(products).where(eq(products.id, id)).get();
   if (!existing) {
     throw new AppError(404, 'Không tìm thấy sản phẩm');
   }
 
-  if (
-    input.price !== undefined &&
-    input.price !== existing.price &&
-    actor.role !== 'admin'
-  ) {
-    throw new AppError(403, 'Chỉ tài khoản quản trị mới được thay đổi đơn giá sản phẩm');
-  }
-
-  const nextPrice = actor.role === 'admin' && input.price !== undefined ? input.price : existing.price;
+  const nextPrice = input.price !== undefined ? input.price : existing.price;
   const now = Date.now();
 
   try {
@@ -231,6 +226,9 @@ export function importStock(
   actor: AuthUser,
   nowMs: number = Date.now()
 ): ProductDto {
+  if (actor.role !== 'admin') {
+    throw new AppError(403, 'Chỉ tài khoản quản trị mới được nhập kho và điều chỉnh tồn kho');
+  }
   return ctx.sqlite.transaction(() => {
     const existing = ctx.db.select().from(products).where(eq(products.id, productId)).get();
     if (!existing) {
